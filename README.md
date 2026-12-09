@@ -2,7 +2,9 @@
 
 Send a git diff, get back a [Conventional Commits](https://www.conventionalcommits.org/)
 message — plus two alternatives, the parsed `type` and `scope` — generated
-by any OpenAI-compatible LLM API (OpenRouter by default).
+by any OpenAI-compatible LLM API (OpenRouter by default). Already have a
+message? `POST /validate` checks it against the spec deterministically —
+no LLM key needed.
 
 Built with FastAPI. The only runtime dependencies are `fastapi` and
 `uvicorn`; the LLM call itself uses Python's standard-library `urllib`.
@@ -32,6 +34,7 @@ the LLM, and the response flags this with `"truncated": true`.
 | GET    | `/`       | Service info and endpoint list          |
 | GET    | `/health` | Health check → `{"status": "ok", ...}`  |
 | POST   | `/commit` | Generate a commit message from a diff   |
+| POST   | `/validate` | Validate a message against Conventional Commits (offline, no LLM key) |
 
 All errors use a consistent shape: `{"error": "..."}`.
 CORS is wide open — this is a developer tool.
@@ -65,6 +68,46 @@ Response:
 - `diff` (string, required) — the raw `git diff` output.
 - `style` (string, optional, default `"conventional"`) — only
   `conventional` is currently supported; anything else returns `400`.
+
+## Validate a message — `POST /validate`
+
+Deterministic checks: known lowercase type, optional scope without
+spaces, space after the colon, lowercase description start, no trailing
+period, subject ≤ 72 chars, blank second line, and breaking-change
+detection (`!` or a `BREAKING CHANGE:` footer). When a fix is obvious,
+a corrected `suggestion` is returned (including synonym types such as
+`feature` → `feat`).
+
+```bash
+curl -X POST http://localhost:8000/validate \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "Feat: Add login endpoint."}'
+```
+
+```json
+{
+  "valid": false,
+  "issues": [
+    "Type 'Feat' must be lowercase",
+    "Description should start with a lowercase letter",
+    "Description should not end with a period"
+  ],
+  "suggestion": "feat: add login endpoint",
+  "type": "feat",
+  "scope": null,
+  "breaking": false
+}
+```
+
+A clean message returns
+`{"valid": true, "issues": [], "suggestion": null, "type": "feat", "scope": "auth", "breaking": false}`.
+
+## Tests
+
+```bash
+pip install pytest httpx
+pytest
+```
 
 ## License
 

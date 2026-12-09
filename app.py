@@ -2,7 +2,9 @@
 
 POST /commit takes a git diff and returns a Conventional Commits message
 plus two alternatives, produced by any OpenAI-compatible chat API
-(OpenRouter by default). Configuration via environment:
+(OpenRouter by default). POST /validate checks a message against the
+Conventional Commits spec deterministically — no LLM key needed.
+Configuration via environment:
 
     LLM_BASE_URL  default https://openrouter.ai/api/v1
     LLM_API_KEY   required, otherwise /commit answers 503
@@ -68,6 +70,19 @@ class CommitResponse(BaseModel):
     type: Optional[str] = None
     scope: Optional[str] = None
     truncated: bool = False
+
+
+class ValidateRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+
+
+class ValidateResponse(BaseModel):
+    valid: bool
+    issues: List[str]
+    suggestion: Optional[str] = None
+    type: Optional[str] = None
+    scope: Optional[str] = None
+    breaking: bool = False
 
 
 # ---------------------------------------------------------------- LLM
@@ -155,6 +170,110 @@ def parse_conventional(message: str):
     return match.group("type"), match.group("scope")
 
 
+# ---------------------------------------------------------------- validate (offline)
+ALLOWED_TYPES = [
+    "feat", "fix", "docs", "style", "refactor", "perf",
+    "test", "build", "ci", "chore", "revert",
+]
+TYPE_SYNONYMS = {
+    "feature": "feat",
+    "bugfix": "fix",
+    "hotfix": "fix",
+    "bug": "fix",
+    "doc": "docs",
+    "documentation": "docs",
+    "tests": "test",
+    "misc": "chore",
+    "wip": "chore",
+    "performance": "perf",
+    "refactoring": "refactor",
+}
+MAX_SUBJECT = 72
+
+HEADER_RE = re.compile(
+    r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?(?P<bang>!)?:(?P<rest>.*)$"
+)
+
+
+def validate_conventional(message: str) -> ValidateResponse:
+    issues: List[str] = []
+    lines = message.strip("\n").splitlines()
+    subject = lines[0].strip() if lines else ""
+    if not subject:
+        return ValidateResponse(valid=False, issues=["Message is empty"])
+
+    breaking = bool(re.search(r"^BREAKING[ -]CHANGE:", message, re.MULTILINE))
+    ctype = scope = None
+    suggestion = None
+
+    m = HEADER_RE.match(subject)
+    if not m:
+        issues.append(
+            "Subject does not follow 'type(scope): description' — "
+            "no type followed by ':' was found"
+        )
+        return ValidateResponse(valid=False, issues=issues, breaking=breaking)
+
+    raw_type = m.group("type")
+    scope = m.group("scope")
+    rest = m.group("rest")
+    if m.group("bang"):
+        breaking = True
+
+    fixed_type = raw_type
+    if raw_type != raw_type.lower():
+        issues.append(f"Type '{raw_type}' must be lowercase")
+        fixed_type = raw_type.lower()
+    if fixed_type not in ALLOWED_TYPES:
+        synonym = TYPE_SYNONYMS.get(fixed_type)
+        issues.append(
+            f"Unknown type '{raw_type}'. Allowed types: {', '.join(ALLOWED_TYPES)}"
+        )
+        fixed_type = synonym or fixed_type
+    else:
+        ctype = fixed_type
+
+    if scope is not None:
+        if scope.strip() == "":
+            issues.append("Scope '()' is empty — remove it or name the scope")
+        elif " " in scope.strip():
+            issues.append(f"Scope '{scope}' must not contain spaces")
+        scope = scope.strip() or None
+
+    if not rest.startswith(" ") and rest != "":
+        issues.append("Missing space after ':'")
+    description = rest.strip()
+    fixed_description = description
+    if not description:
+        issues.append("Description after ':' is empty")
+    else:
+        if description[0].isupper():
+            issues.append("Description should start with a lowercase letter")
+            fixed_description = description[0].lower() + description[1:]
+        if description.endswith("."):
+            issues.append("Description should not end with a period")
+            fixed_description = fixed_description.rstrip(".")
+    if len(subject) > MAX_SUBJECT:
+        issues.append(f"Subject is {len(subject)} characters (max {MAX_SUBJECT})")
+    if len(lines) > 1 and lines[1].strip() != "":
+        issues.append("Second line must be blank (separate subject and body with an empty line)")
+
+    if issues and description:
+        bang = "!" if breaking and m.group("bang") else ""
+        scope_part = f"({scope})" if scope else ""
+        candidate = f"{fixed_type}{scope_part}{bang}: {fixed_description}"
+        if candidate != subject:
+            suggestion = candidate
+    return ValidateResponse(
+        valid=not issues,
+        issues=issues,
+        suggestion=suggestion,
+        type=ctype,
+        scope=scope,
+        breaking=breaking,
+    )
+
+
 # ---------------------------------------------------------------- routes
 @app.get("/")
 def root():
@@ -165,6 +284,7 @@ def root():
             "GET /": "Service info",
             "GET /health": "Health check",
             "POST /commit": "Generate a commit message {diff, style?}",
+            "POST /validate": "Validate a message against Conventional Commits {message} — no LLM key needed",
         },
     }
 
@@ -172,6 +292,12 @@ def root():
 @app.get("/health")
 def health():
     return {"status": "ok", "service": SERVICE}
+
+
+@app.post("/validate")
+def validate(payload: ValidateRequest):
+    """Deterministic Conventional Commits check. No LLM key needed."""
+    return validate_conventional(payload.message)
 
 
 @app.post("/commit")
